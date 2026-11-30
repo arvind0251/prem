@@ -7,6 +7,7 @@ from ntgcalls import TelegramServerError
 from pyrogram import Client
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from IQ_Paid.button_styles import danger_button
+from IQ_Paid.core.vcwatchdog import run_watchdog
 from pytgcalls import PyTgCalls
 from pytgcalls.exceptions import NoActiveGroupCall
 from pytgcalls.types import AudioQuality, ChatUpdate, MediaStream, StreamEnded, Update, VideoQuality
@@ -23,6 +24,7 @@ from IQ_Paid.utils.database import (
     get_loop,
     group_assistant,
     is_autoend,
+    is_music_playing,
     music_on,
     remove_active_chat,
     remove_active_video_chat,
@@ -269,6 +271,26 @@ class Call:
                 ffmpeg_parameters=f"-ss {to_seek} -to {duration}",
             )
         )
+        await assistant.play(chat_id, stream)
+
+    async def _play_again(self, chat_id, source, video, seek=0):
+        """Used by the watchdog: join again and play the current track (from `seek` seconds)."""
+        assistant = await group_assistant(self, chat_id)
+        extra = {"ffmpeg_parameters": f"-ss {int(seek)}"} if seek else {}
+        if video:
+            stream = MediaStream(
+                source,
+                audio_parameters=AudioQuality.HIGH,
+                video_parameters=VideoQuality.FHD_1080p,
+                **extra,
+            )
+        else:
+            stream = MediaStream(
+                source,
+                audio_parameters=AudioQuality.HIGH,
+                video_flags=MediaStream.Flags.IGNORE,
+                **extra,
+            )
         await assistant.play(chat_id, stream)
 
     async def stream_call(self, link):
@@ -566,6 +588,16 @@ class Call:
                     await self.change_stream(cli, update.chat_id)
 
             await make_handlers(client)
+
+        if config.VC_WATCHDOG and not getattr(self, "_watchdog_task", None):
+            self._watchdog_task = asyncio.create_task(
+                run_watchdog(
+                    db=db,
+                    get_assistant=lambda chat_id: group_assistant(self, chat_id),
+                    is_playing=is_music_playing,
+                    play_again=self._play_again,
+                )
+            )
 
 
 Istu = Call()
