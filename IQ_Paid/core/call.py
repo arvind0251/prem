@@ -1,3 +1,4 @@
+from time import monotonic
 import asyncio
 import os
 from datetime import datetime, timedelta
@@ -7,7 +8,9 @@ from ntgcalls import TelegramServerError
 from pyrogram import Client
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from IQ_Paid.button_styles import danger_button
+from IQ_Paid.core.endguard import handle_stream_end
 from IQ_Paid.core.vcwatchdog import run_watchdog
+from IQ_Paid.utils.artistapi import get_fast_stream
 from pytgcalls import PyTgCalls
 from pytgcalls.exceptions import NoActiveGroupCall
 from pytgcalls.types import AudioQuality, ChatUpdate, MediaStream, StreamEnded, Update, VideoQuality
@@ -65,6 +68,8 @@ async def cleanup_all_messages(chat_id: int):
 
 
 class Call:
+    _end_state = {}  # memory of the end-of-stream guard (see core/endguard.py)
+
     def __init__(self):
         self.userbot1 = Client(
             name="IQAss1",
@@ -291,6 +296,7 @@ class Call:
                 video_flags=MediaStream.Flags.IGNORE,
                 **extra,
             )
+        self._end_state.setdefault("quiet", {})[chat_id] = monotonic() + 2  # ignore the echo of the stream we replace
         await assistant.play(chat_id, stream)
 
     async def stream_call(self, link):
@@ -585,7 +591,17 @@ class Call:
 
                 @c.on_update(fl.stream_end())
                 async def stream_end_handler(cli: PyTgCalls, update: StreamEnded):
-                    await self.change_stream(cli, update.chat_id)
+                    verdict = "normal"
+                    if config.VC_WATCHDOG:  # a song that ends too early is resumed, not skipped
+                        verdict = await handle_stream_end(
+                            update.chat_id,
+                            self._end_state,
+                            db=db,
+                            play_again=self._play_again,
+                            fresh_stream=get_fast_stream,
+                        )
+                    if verdict == "normal":
+                        await self.change_stream(cli, update.chat_id)
 
             await make_handlers(client)
 

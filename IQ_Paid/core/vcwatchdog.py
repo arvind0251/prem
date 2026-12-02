@@ -46,7 +46,7 @@ async def check_chat(chat_id, state, *, db, get_assistant, is_playing, play_agai
     key = (track.get("file"), vidid)
     st = state.get(chat_id)
     if not st or st["key"] != key:  # new track: start counting again
-        st = state[chat_id] = {"key": key, "last": None, "base": 0, "pos": 0, "stuck": 0, "tries": 0}
+        st = state[chat_id] = {"key": key, "last": None, "stuck": 0, "tries": 0}
 
     assistant = await get_assistant(chat_id)
     try:
@@ -55,33 +55,36 @@ async def check_chat(chat_id, state, *, db, get_assistant, is_playing, play_agai
     except NotInCallError:
         now, dead = None, True
 
+    try:
+        pos = int(track.get("played") or 0)  # position kept by the bot itself (also right after /seek or a resume)
+    except (TypeError, ValueError):
+        pos = 0
+    total = _seconds(track.get("dur"))
+    if total and pos >= total - 8:  # the track is about to end anyway
+        return "ending"
+
     if not dead:
-        total = _seconds(track.get("dur"))
-        if total and st["base"] + now >= total - 8:  # the track is about to end anyway
-            return "ending"
-        if st["last"] is None:  # first reading (or first after a replay): just remember it
+        if st["last"] is None:  # first reading: just remember it
             pass
-        elif now <= st["last"]:
+        elif now == st["last"]:  # exactly the same second again: no audio went out
             st["stuck"] += 1
-        else:  # time is moving: all good
+        else:  # moved on, or the stream was restarted (seek / resume): healthy
             st["stuck"], st["tries"] = 0, 0
-        if st["last"] is None or now > st["last"]:
-            st["pos"] = st["base"] + now
+            state["_ever_moved"] = True
         st["last"] = now
-        if st["stuck"] < stuck_limit:
+        # if the library's clock has never moved in this process we cannot trust it: do nothing
+        if st["stuck"] < stuck_limit or not state.get("_ever_moved"):
             return "ok"
 
     if st["tries"] >= max_tries:
         return "gave_up"
     st["tries"] += 1
     st["stuck"], st["last"] = 0, None
-    reason = "connection lost" if dead else f"audio stuck at {st['pos']}s"
-    source = (cached_path(vidid) if vidid else None) or track.get("file")
-    log.warning(f"VC watchdog: {reason} in {chat_id}, playing again from {st['pos']}s (try {st['tries']}/{max_tries})")
-    seek = st["pos"] if st["pos"] >= 5 else 0
+    reason = "connection lost" if dead else f"audio stuck at {pos}s"
+    source = (cached_path(vidid) if vidid and track.get("streamtype") == "audio" else None) or track.get("file")
+    log.warning(f"VC watchdog: {reason} in {chat_id}, playing again from {pos}s (try {st['tries']}/{max_tries})")
     try:
-        await play_again(chat_id, source, track.get("streamtype") == "video", seek)
-        st["base"] = seek  # the library counts time from the start of the new stream
+        await play_again(chat_id, source, track.get("streamtype") == "video", pos if pos >= 5 else 0)
         return "recovered"
     except Exception as e:
         log.error(f"VC watchdog: replay failed in {chat_id}: {type(e).__name__}: {str(e)[:150]}")
@@ -100,5 +103,5 @@ async def run_watchdog(*, db, get_assistant, is_playing, play_again, interval=10
                 )
             except Exception as e:  # the watchdog itself must never stop
                 log.error(f"VC watchdog error in {chat_id}: {type(e).__name__}: {str(e)[:150]}")
-        for gone in [c for c in state if c not in db]:
+        for gone in [c for c in state if c != "_ever_moved" and c not in db]:
             state.pop(gone, None)
