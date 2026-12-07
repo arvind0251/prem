@@ -27,6 +27,7 @@ _EXT = (
     ("mpeg", "mp3"), ("mp3", "mp3"), ("mp4", "m4a"), ("m4a", "m4a"), ("aac", "m4a"),
     ("webm", "webm"), ("ogg", "ogg"), ("opus", "ogg"), ("wav", "wav"), ("flac", "flac"),
 )
+SAVE_DELAY = 8  # seconds: let the song start first, then save it (no competing requests at startup)
 _busy = set()
 _tasks = set()
 
@@ -166,6 +167,10 @@ def save_in_background(video_id: str, urls) -> None:
     """Start save_song() without waiting for it (the song keeps playing meanwhile)."""
     if not enabled():
         return
-    task = asyncio.create_task(save_song(video_id, urls))
+    async def later():
+        await asyncio.sleep(SAVE_DELAY)
+        await save_song(video_id, urls)
+
+    task = asyncio.create_task(later())
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)

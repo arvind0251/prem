@@ -64,6 +64,21 @@ async def get_artist_stream(video_id: str, kind: str = "audio"):
     return await asyncio.to_thread(_fetch, video_id, kind)
 
 
+def _playable(url: str) -> bool:
+    """A tiny range request: does this link really give audio (what ffmpeg will need)?"""
+    try:
+        resp = requests.get(url, stream=True, timeout=12, headers={"Range": "bytes=0-1023", "User-Agent": "Mozilla/5.0"})
+        try:
+            ctype = resp.headers.get("Content-Type", "").lower()
+            return resp.status_code in (200, 206) and (
+                ctype.startswith(("audio/", "video/")) or "octet-stream" in ctype or "mpegurl" in ctype
+            )
+        finally:
+            resp.close()
+    except Exception:
+        return False
+
+
 def _fetch_babies(video_id: str):
     if not (YT_API_KEY2 and YTPROXY_URL2):
         return None
@@ -77,19 +92,31 @@ def _fetch_babies(video_id: str):
             logger.error(f"BabiesIQ audio HTTP {resp.status_code}: {video_id}")
             return None
         stream = resp.json().get("stream")
-        return stream if isinstance(stream, str) and stream.startswith("http") else None
+        if not (isinstance(stream, str) and stream.startswith("http")):
+            return None
+        # the link must really play; some links only work with the api key attached
+        keyed = stream + ("&" if "?" in stream else "?") + "api=" + YT_API_KEY2
+        for candidate in (stream, keyed):
+            if _playable(candidate):
+                return candidate
+        logger.error(f"BabiesIQ link is not playable (with or without key): {video_id}")
+        return None
     except Exception as e:
         logger.error(f"BabiesIQ audio failed: {type(e).__name__}")
         return None
 
 
+async def _tag(name, coro):
+    return name, await coro
+
+
 async def get_fast_stream(video_id: str, kind: str = "audio", timeout: float = 15):
     """Ask every configured API at the same time; return the first working stream URL."""
     started = time.monotonic()
-    pending = {asyncio.create_task(get_artist_stream(video_id, kind))}
+    pending = {asyncio.create_task(_tag("ArtistBots", get_artist_stream(video_id, kind)))}
     if kind == "audio":
-        pending.add(asyncio.create_task(asyncio.to_thread(_fetch_babies, video_id)))
-    result = None
+        pending.add(asyncio.create_task(_tag("BabiesIQ", asyncio.to_thread(_fetch_babies, video_id))))
+    result, winner = None, None
     try:
         while pending and result is None:
             left = timeout - (time.monotonic() - started)
@@ -100,17 +127,17 @@ async def get_fast_stream(video_id: str, kind: str = "audio", timeout: float = 1
                 break
             for task in done:
                 try:
-                    value = task.result()
+                    name, value = task.result()
                 except Exception:
-                    value = None
+                    name, value = None, None
                 if value:
-                    result = value
+                    result, winner = value, name
                     break
     finally:
         for task in pending:
             task.cancel()
     if result:
-        logger.info(f"Fast {kind} stream ready in {time.monotonic() - started:.1f}s: {video_id}")
+        logger.info(f"Fast {kind} stream ready in {time.monotonic() - started:.1f}s via {winner}: {video_id}")
     return result
 
 
