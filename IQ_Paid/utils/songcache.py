@@ -27,6 +27,7 @@ _EXT = (
     ("mpeg", "mp3"), ("mp3", "mp3"), ("mp4", "m4a"), ("m4a", "m4a"), ("aac", "m4a"),
     ("webm", "webm"), ("ogg", "ogg"), ("opus", "ogg"), ("wav", "wav"), ("flac", "flac"),
 )
+RETRY_DELAYS = (45, 120, 240)  # seconds: when a link says 'locked / not ready' (HTTP 423), ask again later
 SAVE_DELAY = 8  # seconds: let the song start first, then save it (no competing requests at startup)
 _busy = set()
 _tasks = set()
@@ -95,8 +96,14 @@ def _evict(keep: str = None):
         log.error(f"song cache cleanup failed: {type(e).__name__}: {e}")
 
 
+class _NotReady(RuntimeError):
+    pass
+
+
 async def _download(session, url: str, part: str):
     async with session.get(url, timeout=aiohttp.ClientTimeout(total=180), allow_redirects=True) as resp:
+        if resp.status in (423, 425, 503):
+            raise _NotReady(f"HTTP {resp.status} (locked / not ready)")
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}")
         ctype = resp.headers.get("Content-Type", "")
@@ -139,19 +146,28 @@ async def save_song(video_id: str, urls) -> None:
             log.error("song cache skipped: less than 1 GB of disk left")
             return
         async with aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"}) as session:
-            for url in [u for u in urls if u]:
-                try:
-                    ctype, size = await _download(session, url, part)
-                except Exception as e:
-                    log.error(f"song save failed ({video_id}): {type(e).__name__}: {str(e)[:120]}")
+            for wait in (0,) + RETRY_DELAYS:
+                if wait:
+                    await asyncio.sleep(wait)
+                not_ready = False
+                for url in [u for u in urls if u]:
+                    try:
+                        ctype, size = await _download(session, url, part)
+                    except _NotReady as e:
+                        not_ready = True
+                        log.info(f"song save postponed ({video_id}): {e}")
+                    except Exception as e:
+                        log.error(f"song save failed ({video_id}): {type(e).__name__}: {str(e)[:120]}")
+                    else:
+                        final = os.path.join(SONG_DIR, f"{video_id}.{_ext_for(ctype)}")
+                        os.replace(part, final)
+                        log.info(f"Saved song on VPS: {video_id} ({size / 1048576:.1f} MB)")
+                        _evict(keep=final)
+                        return
                     if os.path.exists(part):
                         os.remove(part)
-                    continue
-                final = os.path.join(SONG_DIR, f"{video_id}.{_ext_for(ctype)}")
-                os.replace(part, final)
-                log.info(f"Saved song on VPS: {video_id} ({size / 1048576:.1f} MB)")
-                _evict(keep=final)
-                return
+                if not not_ready:  # a real error: asking again later will not help
+                    break
     except Exception as e:
         log.error(f"song save crashed ({video_id}): {type(e).__name__}: {e}")
     finally:
